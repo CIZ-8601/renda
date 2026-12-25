@@ -1,0 +1,5 @@
+# 配布用のexeはReleasesに置く
+*.exe
+*.pdb
+# 個人の設定
+renda.ini

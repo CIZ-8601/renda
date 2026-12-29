@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <imm.h>
+#include <shellapi.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +19,7 @@
 #define APP_CLASS L"RendaMainWindow"
 #define APP_TITLE L"連打ツール"
 #define WM_APP_DONE (WM_APP + 1)
+#define WM_APP_TRAY (WM_APP + 2)
 #define INPUT_TAG 0x52454E44 // 自分が送った入力の目印 (dwExtraInfo)
 
 #define CPS_MIN 0.01
@@ -36,7 +38,8 @@ enum {
     ID_KEY1 = 124,                      // KEYS_MAX 個の連番
     ID_SPEED = 130,
     ID_HOTKEY = 140, ID_HOLD, ID_AUTO,
-    ID_COUNT = 150
+    ID_COUNT = 150,
+    ID_MENU_TOGGLE = 200, ID_MENU_EXIT
 };
 
 // ---- 設定 ----
@@ -504,21 +507,37 @@ static void update_status(void)
     set_text(g_sub, sub);
 }
 
-// タスクバーと窓の左上のアイコン。ON は青、OFF は灰色
+// ---- アイコンと通知領域 ----
+static HICON g_icons[2]; // 小さいアイコン [ON]
+static BOOL g_tray;      // 通知領域に出ている
+static UINT g_taskbarCreated;
+
+static BOOL tray(DWORD action)
+{
+    NOTIFYICONDATAW n = { .cbSize = sizeof n, .hWnd = g_wnd, .uID = 1, .uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP };
+    n.uCallbackMessage = WM_APP_TRAY;
+    n.hIcon = g_icons[g_running];
+    lstrcpyW(n.szTip, g_running ? APP_TITLE L"　ON" : APP_TITLE L"　OFF");
+    return Shell_NotifyIconW(action, &n);
+}
+
+// タスクバー、窓の左上、通知領域のアイコン。ON は青、OFF は灰色
 static void update_icon(void)
 {
-    static HICON icons[2][2]; // [ON][大きい方]
+    static HICON large[2];
     static int shown = -1;
     int on = g_running;
     if (shown == on) return;
     shown = on;
-    for (int big = 0; big < 2; big++) {
-        if (!icons[on][big])
-            icons[on][big] = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(on ? 1 : 2), IMAGE_ICON,
-                                        GetSystemMetrics(big ? SM_CXICON : SM_CXSMICON),
-                                        GetSystemMetrics(big ? SM_CYICON : SM_CYSMICON), 0);
-        SendMessageW(g_wnd, WM_SETICON, big ? ICON_BIG : ICON_SMALL, (LPARAM)icons[on][big]);
+    if (!large[on]) {
+        HINSTANCE inst = GetModuleHandleW(NULL);
+        const WCHAR *name = MAKEINTRESOURCEW(on ? 1 : 2);
+        large[on] = LoadImageW(inst, name, IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+        g_icons[on] = LoadImageW(inst, name, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     }
+    SendMessageW(g_wnd, WM_SETICON, ICON_BIG, (LPARAM)large[on]);
+    SendMessageW(g_wnd, WM_SETICON, ICON_SMALL, (LPARAM)g_icons[on]);
+    if (g_tray) tray(NIM_MODIFY);
 }
 
 static void refresh(void)
@@ -968,12 +987,49 @@ static void clicked(int id)
     refresh();
 }
 
+static void toggle(void)
+{
+    if (g_running) stop_run();
+    else start_run();
+}
+
+static void tray_menu(void)
+{
+    WCHAR key[64], s[96];
+    POINT p;
+    HMENU menu = CreatePopupMenu();
+    key_name(cfg.hotkey, key, 64);
+    swprintf(s, 96, g_running ? L"OFFにする（%ls）" : L"ONにする（%ls）", key);
+    AppendMenuW(menu, g_running || has_target() ? MF_STRING : MF_GRAYED, ID_MENU_TOGGLE, s);
+    AppendMenuW(menu, MF_STRING, ID_MENU_EXIT, L"終了");
+    GetCursorPos(&p);
+    SetForegroundWindow(g_wnd); // 外側をクリックしたときにメニューが閉じるように
+    int id = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, 0, g_wnd, NULL);
+    DestroyMenu(menu);
+    if (id == ID_MENU_TOGGLE) toggle();
+    else if (id == ID_MENU_EXIT) PostMessageW(g_wnd, WM_CLOSE, 0, 0);
+}
+
 static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
     case WM_HOTKEY:
-        if (!g_running) start_run();
-        else stop_run();
+        toggle();
+        return 0;
+    case WM_SIZE: // 最小化したら通知領域へしまい、戻ったら通知領域から消す
+        if (w == SIZE_MINIMIZED) {
+            if (!g_tray) g_tray = tray(NIM_ADD);
+            if (g_tray) ShowWindow(h, SW_HIDE);
+        } else if (g_tray) {
+            tray(NIM_DELETE);
+            g_tray = FALSE;
+        }
+        return 0;
+    case WM_APP_TRAY:
+        if (l == WM_LBUTTONUP) {
+            ShowWindow(h, SW_RESTORE);
+            SetForegroundWindow(h);
+        } else if (l == WM_RBUTTONUP) tray_menu();
         return 0;
     case WM_APP_DONE:
         if (g_running && w == g_generation) stop_run();
@@ -1041,10 +1097,12 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:
+        if (g_tray) tray(NIM_DELETE);
         unregister_hotkey();
         PostQuitMessage(0);
         return 0;
     }
+    if (m == g_taskbarCreated && g_tray) tray(NIM_ADD); // エクスプローラーが再起動したら出し直す
     return DefWindowProcW(h, m, w, l);
 }
 
@@ -1079,6 +1137,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     g_wnd = CreateWindowExW(WS_EX_COMPOSITED, APP_CLASS, APP_TITLE, style, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, NULL, NULL, inst, NULL);
     if (!g_wnd) return 1;
+    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    ChangeWindowMessageFilterEx(g_wnd, g_taskbarCreated, MSGFLT_ALLOW, NULL); // 管理者で動かしても届くように
     g_dpi = GetDpiForWindow(g_wnd);
     load_theme();
     create_controls(inst);

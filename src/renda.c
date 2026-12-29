@@ -4,7 +4,9 @@
 #define WIN32_LEAN_AND_MEAN
 #undef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
+#define COBJMACROS
 #include <windows.h>
+#include <initguid.h>
 #include <dwmapi.h>
 #include <imm.h>
 #include <math.h>
@@ -505,6 +507,20 @@ static void update_status(void)
     set_text(g_sub, sub);
 }
 
+static ITaskbarList3 *g_taskbar;
+static UINT g_taskbarReady; // タスクバーにボタンができた合図
+
+// ON の間、タスクバーのアイコンに印を重ねる。
+// ピン留めやショートカットがあるとアイコンの色は変えられないので、印でも示す
+static void update_badge(void)
+{
+    static HICON badge;
+    if (!g_taskbar) return;
+    if (!badge) badge = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(3), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    ITaskbarList3_SetOverlayIcon(g_taskbar, g_wnd, g_running ? badge : NULL, L"ON");
+}
+
 // タスクバーと窓の左上のアイコン。ON は青、OFF は灰色
 static void update_icon(void)
 {
@@ -513,6 +529,7 @@ static void update_icon(void)
     int on = g_running;
     if (shown == on) return;
     shown = on;
+    update_badge();
     for (int big = 0; big < 2; big++) {
         if (!icons[on][big])
             icons[on][big] = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(on ? 1 : 2), IMAGE_ICON,
@@ -1046,14 +1063,17 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         PostQuitMessage(0);
         return 0;
     }
+    if (m && m == g_taskbarReady) { // エクスプローラーが再起動したときも届く
+        if (!g_taskbar) CoCreateInstance(&CLSID_TaskbarList, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskbarList3, (void **)&g_taskbar);
+        update_badge();
+        return 0;
+    }
     return DefWindowProcW(h, m, w, l);
 }
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {
     (void)prev; (void)cmd;
-    // これがないと、スタートメニューにショートカットがあるときタスクバーのアイコンの色が変わらない
-    SetCurrentProcessExplicitAppUserModelID(L"gamezuki62.renda");
     CreateMutexW(NULL, FALSE, L"Local\\RendaSingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND other = FindWindowW(APP_CLASS, NULL);
@@ -1090,6 +1110,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     write_fields();
     register_hotkey();
     refresh();
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    g_taskbarReady = RegisterWindowMessageW(L"TaskbarButtonCreated");
+    ChangeWindowMessageFilterEx(g_wnd, g_taskbarReady, MSGFLT_ALLOW, NULL); // 管理者で動かしても届くように
     ShowWindow(g_wnd, show);
 
     MSG msg;

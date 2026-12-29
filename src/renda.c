@@ -288,14 +288,14 @@ static DWORD WINAPI worker(void *arg)
 }
 
 // ---- 配色 ----
-enum { C_BG, C_BUTTON, C_FIELD, C_SEL, C_HOVER, C_LINE, C_TEXT, C_MUTED, C_ACCENT, C_COUNT };
+enum { C_BG, C_BUTTON, C_FIELD, C_SEL, C_HOVER, C_LINE, C_TEXT, C_MUTED, C_ACCENT, C_ON_ACCENT, C_COUNT };
 static const COLORREF g_light[C_COUNT] = {
     RGB(255, 255, 255), RGB(246, 247, 248), RGB(255, 255, 255), RGB(231, 241, 251), RGB(234, 237, 240),
-    RGB(200, 204, 209), RGB(27, 31, 36), RGB(91, 101, 112), RGB(15, 96, 170)
+    RGB(200, 204, 209), RGB(27, 31, 36), RGB(91, 101, 112), RGB(15, 96, 170), RGB(255, 255, 255)
 };
 static const COLORREF g_dark[C_COUNT] = {
     RGB(31, 34, 38), RGB(43, 47, 53), RGB(24, 27, 30), RGB(38, 59, 80), RGB(56, 61, 68),
-    RGB(76, 83, 92), RGB(240, 242, 244), RGB(166, 175, 184), RGB(110, 184, 240)
+    RGB(76, 83, 92), RGB(240, 242, 244), RGB(166, 175, 184), RGB(110, 184, 240), RGB(16, 24, 32)
 };
 static const COLORREF *g_col = g_light;
 static HBRUSH g_br[C_COUNT];
@@ -414,14 +414,12 @@ static const WCHAR *target_name(void)
 
 static void update_status(void)
 {
-    static LONG lastPaused;
     WCHAR key[64], big[128], sub[128];
     key_name(cfg.hotkey, key, 64);
     if (g_thread) {
         WCHAR num[24];
         group_digits(g_done, num);
-        swprintf(big, 128, g_paused ? L"一時停止中　%ls回" : cfg.hold && !g_held ? L"待機中　%ls回" : L"連打中　%ls回", num);
-        if (lastPaused != g_paused) { lastPaused = g_paused; InvalidateRect(g_status, NULL, TRUE); }
+        swprintf(big, 128, g_paused ? L"ON（一時停止中）　%ls回" : L"ON　%ls回", num);
         if (cfg.hold && !g_held) { // 押していない時間を速度に混ぜない
             g_rate = 0;
             g_rateCount = g_done;
@@ -440,15 +438,33 @@ static void update_status(void)
         swprintf(big, 128, L"%lsは他のアプリが使用中です", key);
         lstrcpyW(sub, L"別のキーに変更してください");
     } else {
-        lstrcpyW(big, L"停止中");
+        lstrcpyW(big, L"OFF");
         swprintf(sub, 128, L"%lsで開始", key);
     }
     set_text(g_status, big);
     set_text(g_sub, sub);
 }
 
+// タスクバーと窓の左上のアイコン。ON は青、OFF は灰色
+static void update_icon(void)
+{
+    static HICON icons[2][2]; // [ON][大きい方]
+    static int shown = -1;
+    int on = g_thread != NULL;
+    if (shown == on) return;
+    shown = on;
+    for (int big = 0; big < 2; big++) {
+        if (!icons[on][big])
+            icons[on][big] = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(on ? 1 : 2), IMAGE_ICON,
+                                        GetSystemMetrics(big ? SM_CXICON : SM_CXSMICON),
+                                        GetSystemMetrics(big ? SM_CYICON : SM_CYSMICON), 0);
+        SendMessageW(g_wnd, WM_SETICON, big ? ICON_BIG : ICON_SMALL, (LPARAM)icons[on][big]);
+    }
+}
+
 static void refresh(void)
 {
+    update_icon();
     WCHAR s[96];
     BOOL run = g_thread != NULL;
     key_name(cfg.key, s, 64);
@@ -723,6 +739,11 @@ static void draw_background(HDC dc)
     RECT r;
     GetClientRect(g_wnd, &r);
     FillRect(dc, &r, g_br[C_BG]);
+    if (g_thread) { // ON の間は状態表示の背景を塗る
+        RECT head = r;
+        head.bottom = px(HEAD_H);
+        FillRect(dc, &head, g_br[C_ACCENT]);
+    }
     r.top = px(HEAD_H);
     r.bottom = r.top + (px(1) > 0 ? px(1) : 1);
     FillRect(dc, &r, g_br[C_LINE]);
@@ -860,7 +881,8 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         HDC dc = (HDC)w;
         int id = GetDlgCtrlID((HWND)l), bg = C_BG, fg = C_TEXT;
         if (id == ID_STATUS || id == ID_SUB) {
-            fg = id == ID_SUB || (g_thread && g_paused) ? C_MUTED : g_thread ? C_ACCENT : C_TEXT;
+            if (g_thread) bg = C_ACCENT, fg = C_ON_ACCENT;
+            else if (id == ID_SUB) fg = C_MUTED;
         } else if (id == ID_NOTE) fg = C_MUTED;
         else if (id != ID_LABEL) bg = C_FIELD;
         SetBkColor(dc, g_col[bg]);

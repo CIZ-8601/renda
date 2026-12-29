@@ -8,6 +8,7 @@
 #include <dwmapi.h>
 #include <imm.h>
 #include <math.h>
+#include <shobjidl.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -1051,6 +1052,8 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {
     (void)prev; (void)cmd;
+    // これがないと、スタートメニューにショートカットがあるときタスクバーのアイコンの色が変わらない
+    SetCurrentProcessExplicitAppUserModelID(L"gamezuki62.renda");
     CreateMutexW(NULL, FALSE, L"Local\\RendaSingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND other = FindWindowW(APP_CLASS, NULL);

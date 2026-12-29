@@ -23,6 +23,8 @@
 #define CPS_MIN 0.01
 #define CPS_MAX 1000.0
 #define COUNT_MAX 999999999.0
+#define KEYS_MAX 4
+#define TARGETS_MAX (3 + KEYS_MAX)
 
 enum { TARGET_LEFT, TARGET_RIGHT, TARGET_MIDDLE, TARGET_KEY };
 enum { TIMER_STATUS = 1, TIMER_HOVER };
@@ -30,7 +32,8 @@ enum { CAP_NONE, CAP_TARGET, CAP_HOTKEY };
 enum {
     ID_STATUS = 100, ID_SUB,
     ID_LABEL, ID_NOTE,
-    ID_LEFT = 120, ID_RIGHT, ID_MIDDLE, ID_KEYBOARD, ID_KEY, // TARGET_* と同じ順
+    ID_LEFT = 120, ID_RIGHT, ID_MIDDLE, // TARGET_* と同じ順
+    ID_KEY1 = 124,                      // KEYS_MAX 個の連番
     ID_SPEED = 130,
     ID_HOTKEY = 140, ID_HOLD, ID_AUTO,
     ID_COUNT = 150
@@ -38,29 +41,42 @@ enum {
 
 // ---- 設定 ----
 static struct {
-    int target;          // TARGET_*
-    UINT key;            // 連打するキー (VK)
+    BOOL mouse[3];       // 連打するボタン (TARGET_* の順)
+    UINT keys[KEYS_MAX]; // 連打するキー (VK)。前から nkeys 個
+    int nkeys;
     double cps;          // 1秒あたりの回数
     int hold;            // 1 = 対象を押している間だけ連打 / 0 = 自動で連打し続ける
     long count;          // 自動停止する回数 (0 = 無制限)
     UINT hotkey;         // 開始/停止キー (VK)
-} cfg = { TARGET_LEFT, 'Z', 20.0, 1, 0, VK_F6 }; // 実行中は変更しない
+} cfg = { { TRUE }, { 0 }, 0, 20.0, 1, 0, VK_F6 }; // 実行中は変更しない
 
 // ---- 状態 ----
+// 連打する対象。1つにつき1本のスレッドが受け持つ
+typedef struct {
+    int kind;                         // TARGET_*
+    UINT key;                         // kind が TARGET_KEY のときの VK
+    UINT generation;
+    HANDLE thread, pressed;           // pressed: 押された合図
+    volatile LONG held, done, paused; // 指で押されている / 連打した回数 / 自分の画面の上なので休止中
+    BOOL taken;                       // 指で押した分を横取りした
+    LONG rateBase;
+} Target;
+static Target g_targets[TARGETS_MAX];
+static int g_ntargets;
+static BOOL g_running;
+static volatile LONG g_alive; // 動いているスレッドの数
 static HWND g_wnd, g_hover; // g_hover: カーソルが乗っているボタン
 static HFONT g_font, g_fontBig, g_fontSmall;
-static HANDLE g_thread, g_stop;
-static HANDLE g_hookThread, g_hookReady, g_pressed; // 長押しの監視用
-static volatile LONG g_held;                       // 対象が指で押されている
+static HANDLE g_stop;
+static HANDLE g_hookThread, g_hookReady; // 長押しの監視用
 static BOOL g_hookOk;
 static UINT g_generation;
 static int g_capture;
 static BOOL g_hotkeyOk;
-static volatile LONG g_done, g_paused; // g_paused: 自分の画面の上なので休止中
 static LARGE_INTEGER g_freq;
 static WCHAR g_ini[MAX_PATH + 16];
 static double g_rate;
-static LONG g_rateCount;
+static BOOL g_rateReady;
 static LONGLONG g_rateTime;
 
 // ---- 連打スレッド ----
@@ -86,15 +102,15 @@ static BOOL wait_until(HANDLE timer, LONGLONG target)
     }
 }
 
-static void make_inputs(INPUT *down, INPUT *up)
+static void make_inputs(const Target *tg, INPUT *down, INPUT *up)
 {
     ZeroMemory(down, sizeof *down);
     ZeroMemory(up, sizeof *up);
-    if (cfg.target == TARGET_KEY) {
+    if (tg->kind == TARGET_KEY) {
         // ゲームにも届きやすいスキャンコードで送る
-        UINT sc = MapVirtualKeyW(cfg.key, MAPVK_VK_TO_VSC_EX);
+        UINT sc = MapVirtualKeyW(tg->key, MAPVK_VK_TO_VSC_EX);
         down->type = INPUT_KEYBOARD;
-        down->ki.wVk = (WORD)cfg.key;
+        down->ki.wVk = (WORD)tg->key;
         down->ki.dwExtraInfo = INPUT_TAG;
         down->ki.wScan = (WORD)(sc & 0xFF);
         if (sc & 0xFF) down->ki.dwFlags = KEYEVENTF_SCANCODE;
@@ -103,7 +119,7 @@ static void make_inputs(INPUT *down, INPUT *up)
         up->ki.dwFlags |= KEYEVENTF_KEYUP;
         return;
     }
-    int t = cfg.target;
+    int t = tg->kind;
     // 左右ボタンを入れ替えている環境では SendInput も入れ替わるので戻す
     if (GetSystemMetrics(SM_SWAPBUTTON) && t != TARGET_MIDDLE)
         t = t == TARGET_LEFT ? TARGET_RIGHT : TARGET_LEFT;
@@ -116,9 +132,9 @@ static void make_inputs(INPUT *down, INPUT *up)
 }
 
 // 自分の画面を連打して設定を壊さないための判定
-static BOOL over_self(void)
+static BOOL over_self(const Target *tg)
 {
-    if (cfg.target == TARGET_KEY) return GetForegroundWindow() == g_wnd && !IsIconic(g_wnd);
+    if (tg->kind == TARGET_KEY) return GetForegroundWindow() == g_wnd && !IsIconic(g_wnd);
     POINT p;
     if (!GetCursorPos(&p)) return FALSE;
     HWND w = WindowFromPoint(p);
@@ -127,29 +143,29 @@ static BOOL over_self(void)
     return pid == GetCurrentProcessId();
 }
 
-static void click_loop(HANDLE timer)
+static void click_loop(Target *tg, HANDLE timer)
 {
     const double freq = (double)g_freq.QuadPart;
     const double period = freq / cfg.cps;
     INPUT down, up;
-    make_inputs(&down, &up);
+    make_inputs(tg, &down, &up);
     // 押しっぱなし時間は間隔の半分、最大25ms（1フレームごとに入力を見るゲーム向け）
     double press = period / 2;
     if (press > freq * 0.025) press = freq * 0.025;
 
     double next = (double)now_ticks();
     for (long n = 0; cfg.count == 0 || n < cfg.count;) {
-        if (over_self()) {
-            InterlockedExchange(&g_paused, 1);
+        if (over_self(tg)) {
+            InterlockedExchange(&tg->paused, 1);
             if (!wait_until(timer, now_ticks() + g_freq.QuadPart / 50)) return;
             next = (double)now_ticks();
             continue;
         }
-        InterlockedExchange(&g_paused, 0);
+        InterlockedExchange(&tg->paused, 0);
         SendInput(1, &down, sizeof down);
         BOOL go = wait_until(timer, (LONGLONG)(next + press));
         SendInput(1, &up, sizeof up); // 停止時も必ず離す
-        InterlockedExchange(&g_done, ++n);
+        InterlockedExchange(&tg->done, ++n);
         if (!go) return;
         // 予定時刻を積み上げるので誤差が溜まらない。大きく遅れたら追いかけず仕切り直す
         next += period;
@@ -160,13 +176,13 @@ static void click_loop(HANDLE timer)
 }
 
 // 対象が押されている間だけ連打する。短く押したときも必ず1回は出す
-static void hold_loop(HANDLE timer)
+static void hold_loop(Target *tg, HANDLE timer)
 {
     const double freq = (double)g_freq.QuadPart;
     const double period = freq / cfg.cps;
-    HANDLE h[2] = { g_stop, g_pressed };
+    HANDLE h[2] = { g_stop, tg->pressed };
     INPUT down, up;
-    make_inputs(&down, &up);
+    make_inputs(tg, &down, &up);
     double press = period / 2;
     if (press > freq * 0.025) press = freq * 0.025;
 
@@ -174,12 +190,12 @@ static void hold_loop(HANDLE timer)
         double next = (double)now_ticks();
         long n = 0;
         do {
-            ResetEvent(g_pressed);
-            if (!over_self()) {
+            ResetEvent(tg->pressed);
+            if (!over_self(tg)) {
                 SendInput(1, &down, sizeof down);
                 BOOL go = wait_until(timer, (LONGLONG)(next + press));
                 SendInput(1, &up, sizeof up); // 停止時も必ず離す
-                InterlockedIncrement(&g_done);
+                InterlockedIncrement(&tg->done);
                 n++;
                 if (!go) return;
             }
@@ -187,40 +203,42 @@ static void hold_loop(HANDLE timer)
             double t = (double)now_ticks();
             if (t - next > freq * 0.05) next = t;
             // 遅い連打でも、離したらすぐ次の長押しに備える
-            while (g_held && (t = (double)now_ticks()) < next) {
+            while (tg->held && (t = (double)now_ticks()) < next) {
                 double slice = t + freq * 0.01;
                 if (!wait_until(timer, (LONGLONG)(slice < next ? slice : next))) return;
             }
-        } while (g_held && (cfg.count == 0 || n < cfg.count));
+        } while (tg->held && (cfg.count == 0 || n < cfg.count));
     }
 }
 
 // ---- 長押しの監視 ----
 // 指で押した分はここで止め、代わりに hold_loop が押す・離すを送る。TRUE なら元の入力を捨てる
-static BOOL physical(BOOL down, BOOL self)
+static BOOL physical(Target *tg, BOOL down)
 {
-    static BOOL taken;
     if (down) {
-        if (g_held) return TRUE; // キーの自動リピート
-        taken = !self;
-        if (!taken) return FALSE;
-        InterlockedExchange(&g_held, 1);
-        SetEvent(g_pressed);
+        if (tg->held) return TRUE; // キーの自動リピート
+        tg->taken = !over_self(tg);
+        if (!tg->taken) return FALSE;
+        InterlockedExchange(&tg->held, 1);
+        SetEvent(tg->pressed);
         return TRUE;
     }
-    if (!g_held) return FALSE;
-    InterlockedExchange(&g_held, 0);
-    return taken;
+    if (!tg->held) return FALSE;
+    InterlockedExchange(&tg->held, 0);
+    return tg->taken;
 }
 
 static LRESULT CALLBACK mouse_hook(int code, WPARAM w, LPARAM l)
 {
     static const UINT downs[] = { WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN };
     const MSLLHOOKSTRUCT *m = (const MSLLHOOKSTRUCT *)l;
-    if (code == HC_ACTION && m->dwExtraInfo != INPUT_TAG) {
-        UINT down = downs[cfg.target];
-        if ((w == down && physical(TRUE, over_self())) || (w == down + 1 && physical(FALSE, FALSE))) return 1;
-    }
+    if (code == HC_ACTION && m->dwExtraInfo != INPUT_TAG)
+        for (int i = 0; i < g_ntargets; i++) {
+            Target *tg = &g_targets[i];
+            if (tg->kind == TARGET_KEY) continue;
+            UINT down = downs[tg->kind];
+            if ((w == down || w == down + 1) && physical(tg, w == down)) return 1;
+        }
     return CallNextHookEx(NULL, code, w, l);
 }
 
@@ -230,8 +248,10 @@ static LRESULT CALLBACK key_hook(int code, WPARAM w, LPARAM l)
     if (code == HC_ACTION && k->dwExtraInfo != INPUT_TAG) {
         UINT vk = k->vkCode;
         if (vk >= VK_LSHIFT && vk <= VK_RMENU) vk = VK_SHIFT + (vk - VK_LSHIFT) / 2; // 左右の区別をなくす
-        BOOL up = k->flags & LLKHF_UP;
-        if (vk == cfg.key && physical(!up, !up && over_self())) return 1;
+        for (int i = 0; i < g_ntargets; i++) {
+            Target *tg = &g_targets[i];
+            if (tg->kind == TARGET_KEY && tg->key == vk && physical(tg, !(k->flags & LLKHF_UP))) return 1;
+        }
     }
     return CallNextHookEx(NULL, code, w, l);
 }
@@ -242,13 +262,19 @@ static DWORD WINAPI hook_thread(void *arg)
     (void)arg;
     MSG msg;
     PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE); // メッセージ受付を先に作る
-    BOOL key = cfg.target == TARGET_KEY;
-    HHOOK hook = SetWindowsHookExW(key ? WH_KEYBOARD_LL : WH_MOUSE_LL, key ? key_hook : mouse_hook, GetModuleHandleW(NULL), 0);
-    g_hookOk = hook != NULL;
+    BOOL mouse = FALSE, key = FALSE;
+    for (int i = 0; i < g_ntargets; i++) {
+        if (g_targets[i].kind == TARGET_KEY) key = TRUE;
+        else mouse = TRUE;
+    }
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    HHOOK mh = mouse ? SetWindowsHookExW(WH_MOUSE_LL, mouse_hook, inst, 0) : NULL;
+    HHOOK kh = key ? SetWindowsHookExW(WH_KEYBOARD_LL, key_hook, inst, 0) : NULL;
+    g_hookOk = (!mouse || mh) && (!key || kh);
     SetEvent(g_hookReady);
-    if (!hook) return 0;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) { }
-    UnhookWindowsHookEx(hook);
+    if (g_hookOk) while (GetMessageW(&msg, NULL, 0, 0) > 0) { }
+    if (mh) UnhookWindowsHookEx(mh);
+    if (kh) UnhookWindowsHookEx(kh);
     return 0;
 }
 
@@ -259,13 +285,10 @@ static void stop_hook(void)
     WaitForSingleObject(g_hookThread, INFINITE);
     CloseHandle(g_hookThread);
     g_hookThread = NULL;
-    g_held = 0;
 }
 
 static BOOL start_hook(void)
 {
-    g_held = 0;
-    ResetEvent(g_pressed);
     g_hookThread = CreateThread(NULL, 0, hook_thread, NULL, 0, NULL);
     if (!g_hookThread) return FALSE;
     SetThreadPriority(g_hookThread, THREAD_PRIORITY_HIGHEST);
@@ -276,14 +299,17 @@ static BOOL start_hook(void)
 
 static DWORD WINAPI worker(void *arg)
 {
+    Target *tg = arg;
+    const UINT generation = tg->generation;
     HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
     if (timer) {
-        if (cfg.hold) hold_loop(timer);
-        else click_loop(timer);
+        if (cfg.hold) hold_loop(tg, timer);
+        else click_loop(tg, timer);
         CloseHandle(timer);
     }
-    PostMessageW(g_wnd, WM_APP_DONE, (UINT)(UINT_PTR)arg, 0);
+    // 全部の対象が終わったら停止を頼む
+    if (InterlockedDecrement(&g_alive) == 0) PostMessageW(g_wnd, WM_APP_DONE, generation, 0);
     return 0;
 }
 
@@ -318,29 +344,32 @@ static void load_theme(void)
 enum { K_LABEL, K_EDIT, K_SEG, K_KEY };
 #define CLIENT_W 356
 #define HEAD_H 56
-#define CLIENT_H 244
+#define CLIENT_H 278
 #define ROW_H 26
 
 static const struct { int id, kind; const WCHAR *text; int x, y, w; } g_items[] = {
-    { ID_LABEL, K_LABEL, L"対象", 16, 68, 92 },
-    { ID_LEFT, K_SEG, L"左", 112, 68, 38 },
-    { ID_RIGHT, K_SEG, L"右", 154, 68, 38 },
-    { ID_MIDDLE, K_SEG, L"中", 196, 68, 38 },
-    { ID_KEYBOARD, K_SEG, L"キー", 238, 68, 38 },
-    { ID_KEY, K_KEY, L"", 280, 68, 60 },
-    { ID_LABEL, K_LABEL, L"速度", 16, 102, 92 },
-    { ID_SPEED, K_EDIT, L"", 112, 102, 64 },
-    { ID_LABEL, K_LABEL, L"回/秒", 182, 102, 38 },
-    { ID_NOTE, K_LABEL, L"（最大1000）", 220, 102, 120 },
-    { ID_LABEL, K_LABEL, L"開始/停止キー", 16, 136, 92 },
-    { ID_HOTKEY, K_KEY, L"", 112, 136, 132 },
-    { ID_LABEL, K_LABEL, L"動作", 16, 170, 92 },
-    { ID_HOLD, K_SEG, L"押している間だけ", 112, 170, 122 },
-    { ID_AUTO, K_SEG, L"自動", 238, 170, 102 },
-    { ID_LABEL, K_LABEL, L"回数制限", 16, 204, 92 },
-    { ID_COUNT, K_EDIT, L"", 112, 204, 64 },
-    { ID_LABEL, K_LABEL, L"回", 182, 204, 16 },
-    { ID_NOTE, K_LABEL, L"（0で無制限）", 198, 204, 120 },
+    { ID_LABEL, K_LABEL, L"マウス", 16, 68, 92 },
+    { ID_LEFT, K_SEG, L"左", 112, 68, 54 },
+    { ID_RIGHT, K_SEG, L"右", 170, 68, 54 },
+    { ID_MIDDLE, K_SEG, L"中", 228, 68, 54 },
+    { ID_LABEL, K_LABEL, L"キー", 16, 102, 92 },
+    { ID_KEY1, K_KEY, L"", 112, 102, 54 },
+    { ID_KEY1 + 1, K_KEY, L"", 170, 102, 54 },
+    { ID_KEY1 + 2, K_KEY, L"", 228, 102, 54 },
+    { ID_KEY1 + 3, K_KEY, L"", 286, 102, 54 },
+    { ID_LABEL, K_LABEL, L"速度", 16, 136, 92 },
+    { ID_SPEED, K_EDIT, L"", 112, 136, 64 },
+    { ID_LABEL, K_LABEL, L"回/秒", 182, 136, 38 },
+    { ID_NOTE, K_LABEL, L"（最大1000）", 220, 136, 120 },
+    { ID_LABEL, K_LABEL, L"開始/停止キー", 16, 170, 92 },
+    { ID_HOTKEY, K_KEY, L"", 112, 170, 132 },
+    { ID_LABEL, K_LABEL, L"動作", 16, 204, 92 },
+    { ID_HOLD, K_SEG, L"押している間だけ", 112, 204, 122 },
+    { ID_AUTO, K_SEG, L"自動", 238, 204, 102 },
+    { ID_LABEL, K_LABEL, L"回数制限", 16, 238, 92 },
+    { ID_COUNT, K_EDIT, L"", 112, 238, 64 },
+    { ID_LABEL, K_LABEL, L"回", 182, 238, 16 },
+    { ID_NOTE, K_LABEL, L"（0で無制限）", 198, 238, 120 },
 };
 #define ITEMS ((int)ARRAYSIZE(g_items))
 static HWND g_hwnds[ITEMS], g_status, g_sub;
@@ -355,7 +384,7 @@ static int kind_of(int id)
 
 static BOOL is_on(int id)
 {
-    if (id >= ID_LEFT && id <= ID_KEYBOARD) return id - ID_LEFT == cfg.target;
+    if (id >= ID_LEFT && id <= ID_MIDDLE) return cfg.mouse[id - ID_LEFT];
     switch (id) {
     case ID_HOLD: return cfg.hold;
     case ID_AUTO: return !cfg.hold;
@@ -380,14 +409,34 @@ static void set_text(HWND h, const WCHAR *s)
     if (lstrcmpW(old, s)) SetWindowTextW(h, s);
 }
 
+static BOOL any_held(void)
+{
+    for (int i = 0; i < g_ntargets; i++) if (g_targets[i].held) return TRUE;
+    return FALSE;
+}
+
+static void reset_rate(void)
+{
+    for (int i = 0; i < g_ntargets; i++) g_targets[i].rateBase = g_targets[i].done;
+    g_rate = 0;
+    g_rateReady = FALSE;
+    g_rateTime = now_ticks();
+}
+
+// 対象が複数でも設定の速度と比べられるよう、合計ではなく一番速い対象の速さを出す
 static void update_rate(void)
 {
     LONGLONG t = now_ticks();
-    double sec = (double)(t - g_rateTime) / (double)g_freq.QuadPart;
+    double sec = (double)(t - g_rateTime) / (double)g_freq.QuadPart, best = 0;
     if (sec < 1.0) return;
-    LONG n = g_done;
-    g_rate = g_rateCount || g_rate > 0 ? (n - g_rateCount) / sec : 0; // 最初の1秒は端数なので出さない
-    g_rateCount = n;
+    for (int i = 0; i < g_ntargets; i++) {
+        LONG n = g_targets[i].done;
+        double v = (n - g_targets[i].rateBase) / sec;
+        if (v > best) best = v;
+        g_targets[i].rateBase = n;
+    }
+    g_rate = g_rateReady ? best : 0; // 最初の1秒は端数なので出さない
+    g_rateReady = TRUE;
     g_rateTime = t;
 }
 
@@ -407,26 +456,35 @@ static const WCHAR *target_name(void)
 {
     static const WCHAR *mouse[] = { L"左ボタン", L"右ボタン", L"中ボタン" };
     static WCHAR key[64];
-    if (cfg.target != TARGET_KEY) return mouse[cfg.target];
-    key_name(cfg.key, key, 64);
+    if (g_ntargets != 1) return L"対象";
+    if (g_targets[0].kind != TARGET_KEY) return mouse[g_targets[0].kind];
+    key_name(g_targets[0].key, key, 64);
     return key;
 }
+
+static BOOL has_target(void) { return cfg.nkeys || cfg.mouse[0] || cfg.mouse[1] || cfg.mouse[2]; }
 
 static void update_status(void)
 {
     WCHAR key[64], big[128], sub[128];
     key_name(cfg.hotkey, key, 64);
-    if (g_thread) {
+    if (g_running) {
         WCHAR num[24];
-        group_digits(g_done, num);
-        swprintf(big, 128, g_paused ? L"ON（一時停止中）　%ls回" : L"ON　%ls回", num);
-        if (cfg.hold && !g_held) { // 押していない時間を速度に混ぜない
-            g_rate = 0;
-            g_rateCount = g_done;
-            g_rateTime = now_ticks();
-        } else update_rate();
-        if (g_paused) lstrcpyW(sub, cfg.target == TARGET_KEY ? L"他のウィンドウに切り替えると再開します" : L"カーソルをウィンドウの外に出すと再開します");
-        else if (cfg.hold && !g_held) swprintf(sub, 128, L"%lsを押している間だけ連打（%lsで停止）", target_name(), key);
+        long done = 0;
+        int paused = 0, keys = 0;
+        for (int i = 0; i < g_ntargets; i++) {
+            done += g_targets[i].done;
+            paused += g_targets[i].paused;
+            keys += g_targets[i].kind == TARGET_KEY;
+        }
+        BOOL idle = cfg.hold && !any_held(), rest = paused == g_ntargets; // 全部休んでいるときだけ知らせる
+        group_digits(done, num);
+        swprintf(big, 128, rest ? L"ON（一時停止中）　%ls回" : L"ON　%ls回", num);
+        if (idle) reset_rate(); // 押していない時間を速度に混ぜない
+        else update_rate();
+        if (rest) lstrcpyW(sub, !keys ? L"カーソルをウィンドウの外に出すと再開します" : keys == g_ntargets ?
+                           L"他のウィンドウに切り替えると再開します" : L"このウィンドウから離れると再開します");
+        else if (idle) swprintf(sub, 128, L"%lsを押している間だけ連打（%lsで停止）", target_name(), key);
         else {
             int n = swprintf(sub, 128, L"%lsで停止", key);
             if (cfg.cps >= 2 && g_rate > 0) swprintf(sub + n, 128 - n, L"（実測 %.1f回/秒）", g_rate);
@@ -439,7 +497,8 @@ static void update_status(void)
         lstrcpyW(sub, L"別のキーに変更してください");
     } else {
         lstrcpyW(big, L"OFF");
-        swprintf(sub, 128, L"%lsで開始", key);
+        if (has_target()) swprintf(sub, 128, L"%lsで開始", key);
+        else lstrcpyW(sub, L"連打するボタンかキーを選んでください");
     }
     set_text(g_status, big);
     set_text(g_sub, sub);
@@ -450,7 +509,7 @@ static void update_icon(void)
 {
     static HICON icons[2][2]; // [ON][大きい方]
     static int shown = -1;
-    int on = g_thread != NULL;
+    int on = g_running;
     if (shown == on) return;
     shown = on;
     for (int big = 0; big < 2; big++) {
@@ -466,22 +525,26 @@ static void refresh(void)
 {
     update_icon();
     WCHAR s[96];
-    BOOL run = g_thread != NULL;
-    key_name(cfg.key, s, 64);
-    set_text(item(ID_KEY), g_capture == CAP_TARGET ? L"入力待ち" : s);
+    BOOL run = g_running;
+    // 登録済みのキーと、その右に「追加」を1つ出す
+    for (int i = 0; i < KEYS_MAX; i++) {
+        HWND h = item(ID_KEY1 + i);
+        if (i < cfg.nkeys) key_name(cfg.keys[i], s, 64);
+        else lstrcpyW(s, L"追加");
+        set_text(h, s);
+        BOOL show = i < cfg.nkeys || (i == cfg.nkeys && !run);
+        if (!show && GetFocus() == h) SetFocus(g_wnd);
+        ShowWindow(h, show ? SW_SHOWNA : SW_HIDE);
+    }
     key_name(cfg.hotkey, s, 64);
     lstrcatW(s, L" 変更");
     set_text(item(ID_HOTKEY), g_capture == CAP_HOTKEY ? L"入力待ち" : s);
 
-    BOOL mouse = cfg.target != TARGET_KEY;
-    ShowWindow(item(ID_KEY), mouse ? SW_HIDE : SW_SHOWNA); // キー連打のときだけ出す
     for (int i = 0; i < ITEMS; i++) {
-        int id = g_items[i].id;
         if (g_items[i].kind == K_EDIT) SendMessageW(g_hwnds[i], EM_SETREADONLY, run, 0);
         else if (g_items[i].kind > K_EDIT) {
-            BOOL on = !run && (id != ID_KEY || !mouse);
-            if (!on && GetFocus() == g_hwnds[i]) SetFocus(g_wnd);
-            EnableWindow(g_hwnds[i], on);
+            if (run && GetFocus() == g_hwnds[i]) SetFocus(g_wnd);
+            EnableWindow(g_hwnds[i], !run);
         }
     }
     update_status();
@@ -536,24 +599,45 @@ static void save_num(const WCHAR *name, double v)
     WritePrivateProfileStringW(L"renda", name, s, g_ini);
 }
 
+static BOOL has_key(UINT vk)
+{
+    for (int i = 0; i < cfg.nkeys; i++) if (cfg.keys[i] == vk) return TRUE;
+    return FALSE;
+}
+
+static void add_key(UINT vk)
+{
+    if (vk && vk != cfg.hotkey && cfg.nkeys < KEYS_MAX && !has_key(vk)) cfg.keys[cfg.nkeys++] = vk;
+}
+
+static const WCHAR *g_mouseNames[] = { L"left", L"right", L"middle" };
+
 static void load_config(void)
 {
     DWORD n = GetModuleFileNameW(NULL, g_ini, MAX_PATH);
     while (n && g_ini[n - 1] != L'\\') n--;
     lstrcpyW(g_ini + n, L"renda.ini");
-    cfg.target = (int)load_num(L"target", cfg.target, TARGET_LEFT, TARGET_KEY);
-    cfg.key = (UINT)load_num(L"key", cfg.key, 1, 254);
     cfg.cps = load_num(L"cps", cfg.cps, CPS_MIN, CPS_MAX);
     cfg.hold = !(int)load_num(L"auto", !cfg.hold, 0, 1);
     cfg.count = (long)load_num(L"count", cfg.count, 0, COUNT_MAX);
     cfg.hotkey = (UINT)load_num(L"hotkey", cfg.hotkey, 1, 254);
-    if (cfg.key == cfg.hotkey) cfg.key = cfg.hotkey == 'Z' ? 'X' : 'Z';
+    int old = (int)load_num(L"target", TARGET_LEFT, TARGET_LEFT, TARGET_KEY); // 1.0.0 は対象が1つだけ
+    for (int i = 0; i < 3; i++) cfg.mouse[i] = load_num(g_mouseNames[i], old == i, 0, 1) == 1;
+    for (int i = 0; i < KEYS_MAX; i++) {
+        WCHAR name[8];
+        swprintf(name, 8, L"key%d", i + 1);
+        add_key((UINT)load_num(name, i == 0 && old == TARGET_KEY ? load_num(L"key", 'Z', 1, 254) : 0, 0, 254));
+    }
 }
 
 static void save_config(void)
 {
-    save_num(L"target", cfg.target);
-    save_num(L"key", cfg.key);
+    for (int i = 0; i < 3; i++) save_num(g_mouseNames[i], cfg.mouse[i]);
+    for (int i = 0; i < KEYS_MAX; i++) {
+        WCHAR name[8];
+        swprintf(name, 8, L"key%d", i + 1);
+        save_num(name, i < cfg.nkeys ? cfg.keys[i] : 0);
+    }
     save_num(L"cps", cfg.cps);
     save_num(L"auto", !cfg.hold);
     save_num(L"count", cfg.count);
@@ -580,34 +664,55 @@ static void register_hotkey(void)
 // ---- 開始・停止 ----
 static void stop_run(void)
 {
-    if (!g_thread) return;
+    if (!g_running) return;
     SetEvent(g_stop);
-    WaitForSingleObject(g_thread, INFINITE);
-    CloseHandle(g_thread);
-    g_thread = NULL;
+    for (int i = 0; i < g_ntargets; i++) {
+        if (!g_targets[i].thread) continue;
+        WaitForSingleObject(g_targets[i].thread, INFINITE);
+        CloseHandle(g_targets[i].thread);
+    }
+    stop_hook(); // 監視は pressed を使うので、閉じる前に止める
+    for (int i = 0; i < g_ntargets; i++) CloseHandle(g_targets[i].pressed);
+    g_running = FALSE;
     KillTimer(g_wnd, TIMER_STATUS);
-    stop_hook();
     refresh();
+}
+
+static void add_target(int kind, UINT key)
+{
+    Target *tg = &g_targets[g_ntargets++];
+    ZeroMemory(tg, sizeof *tg);
+    tg->kind = kind;
+    tg->key = key;
+    tg->generation = g_generation;
+    tg->pressed = CreateEventW(NULL, FALSE, FALSE, NULL);
 }
 
 static void start_run(void)
 {
-    if (g_thread || g_capture) return;
+    if (g_running || g_capture) return;
+    if (!has_target()) { MessageBeep(MB_ICONWARNING); return; }
     read_fields();
-    g_done = 0;
-    g_rate = 0;
-    g_rateCount = 0;
-    g_rateTime = now_ticks();
-    g_paused = 0;
+    g_generation++;
+    g_ntargets = 0;
+    for (int i = 0; i < 3; i++) if (cfg.mouse[i]) add_target(i, 0);
+    for (int i = 0; i < cfg.nkeys; i++) add_target(TARGET_KEY, cfg.keys[i]);
+    reset_rate();
     ResetEvent(g_stop);
-    if (cfg.hold && !start_hook()) {
+    g_running = TRUE;
+    BOOL ok = !cfg.hold || start_hook();
+    g_alive = g_ntargets;
+    for (int i = 0; ok && i < g_ntargets; i++) {
+        Target *tg = &g_targets[i];
+        tg->thread = CreateThread(NULL, 0, worker, tg, 0, NULL);
+        if (tg->thread) SetThreadPriority(tg->thread, THREAD_PRIORITY_HIGHEST);
+        else ok = FALSE;
+    }
+    if (!ok) {
+        stop_run();
         set_text(g_status, L"開始できませんでした");
-        set_text(g_sub, L"入力の監視を始められません");
         return;
     }
-    g_thread = CreateThread(NULL, 0, worker, (void *)(UINT_PTR)++g_generation, 0, NULL);
-    if (!g_thread) { stop_hook(); return; }
-    SetThreadPriority(g_thread, THREAD_PRIORITY_HIGHEST);
     SetTimer(g_wnd, TIMER_STATUS, 100, NULL);
     refresh();
 }
@@ -632,15 +737,17 @@ static void captured(UINT vk)
 {
     if (vk == VK_ESCAPE) { end_capture(); return; }
     BOOL mod = vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN;
+    BOOL hot = g_capture == CAP_HOTKEY;
     // 開始キーと連打キーが同じだと自分で自分を止めてしまう
-    BOOL same = vk == (g_capture == CAP_TARGET ? cfg.hotkey : cfg.key);
-    if (same || (mod && g_capture == CAP_HOTKEY)) {
+    BOOL same = hot ? has_key(vk) : vk == cfg.hotkey, twice = !hot && has_key(vk);
+    if (same || twice || (mod && hot)) {
         MessageBeep(MB_ICONWARNING);
-        set_text(g_sub, same ? L"開始/停止キーと連打キーは同じにできません" : L"Shiftなどの修飾キーは使えません");
+        set_text(g_sub, same ? L"開始/停止キーと連打キーは同じにできません" :
+                 twice ? L"そのキーは登録済みです" : L"Shiftなどの修飾キーは使えません");
         return;
     }
-    if (g_capture == CAP_TARGET) cfg.key = vk;
-    else cfg.hotkey = vk;
+    if (hot) cfg.hotkey = vk;
+    else add_key(vk);
     end_capture();
 }
 
@@ -739,7 +846,7 @@ static void draw_background(HDC dc)
     RECT r;
     GetClientRect(g_wnd, &r);
     FillRect(dc, &r, g_br[C_BG]);
-    if (g_thread) { // ON の間は状態表示の背景を塗る
+    if (g_running) { // ON の間は状態表示の背景を塗る
         RECT head = r;
         head.bottom = px(HEAD_H);
         FillRect(dc, &head, g_br[C_ACCENT]);
@@ -760,24 +867,42 @@ static void text_in(HDC dc, const WCHAR *s, RECT r, int color, UINT align)
     DrawTextW(dc, s, -1, &r, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
-// 割り当て中のキー。開始/停止キーは右に「変更」が付く
+// 割り当て中のキー。開始/停止キーは右に「変更」、連打するキーは中に「×」が付く
 static void paint_key(HDC dc, RECT r, int id, BOOL down, BOOL hover, BOOL focus)
 {
     WCHAR s[64];
-    BOOL start = id == ID_HOTKEY, wait = g_capture == (start ? CAP_HOTKEY : CAP_TARGET);
     int button = hover || down ? C_HOVER : C_BUTTON;
-    RECT key = r;
     FillRect(dc, &r, g_br[C_BG]);
-    if (start) {
+    if (id == ID_HOTKEY) {
+        BOOL wait = g_capture == CAP_HOTKEY;
+        RECT key = r;
         key.right = px(76);
         r.left = px(80);
         round_box(dc, r, px(4), button, focus && !wait ? C_ACCENT : C_LINE, C_BG);
-        text_in(dc, L"変更", r, g_thread ? C_MUTED : C_TEXT, DT_CENTER);
+        text_in(dc, L"変更", r, g_running ? C_MUTED : C_TEXT, DT_CENTER);
+        if (wait) lstrcpyW(s, L"入力待ち");
+        else key_name(cfg.hotkey, s, 64);
+        round_box(dc, key, px(4), C_FIELD, wait ? C_ACCENT : C_LINE, C_BG);
+        text_in(dc, s, key, C_TEXT, DT_CENTER);
+        return;
     }
-    if (wait) lstrcpyW(s, L"入力待ち");
-    else key_name(start ? cfg.hotkey : cfg.key, s, 64);
-    round_box(dc, key, px(4), start || wait ? C_FIELD : button, wait || (focus && !start) ? C_ACCENT : C_LINE, C_BG);
-    text_in(dc, s, key, C_TEXT, DT_CENTER);
+    int i = id - ID_KEY1;
+    if (i >= cfg.nkeys) {
+        BOOL wait = g_capture == CAP_TARGET;
+        round_box(dc, r, px(4), wait ? C_FIELD : button, wait || focus ? C_ACCENT : C_LINE, C_BG);
+        text_in(dc, wait ? L"入力待ち" : L"追加", r, C_TEXT, DT_CENTER);
+        return;
+    }
+    round_box(dc, r, px(4), g_running || hover || down ? C_HOVER : C_SEL, g_running ? C_LINE : C_ACCENT, C_BG);
+    key_name(cfg.keys[i], s, 64);
+    if (!g_running) {
+        RECT x = r;
+        x.left = x.right - px(16);
+        r.left += px(3);
+        r.right = x.left;
+        text_in(dc, L"×", x, hover || focus ? C_TEXT : C_MUTED, DT_CENTER);
+    }
+    text_in(dc, s, r, C_TEXT, DT_CENTER);
 }
 
 static void paint_button(const DRAWITEMSTRUCT *d)
@@ -827,13 +952,17 @@ static void set_hover(HWND h)
 
 static void clicked(int id)
 {
-    if (g_thread) return;
+    if (g_running) return;
     read_fields();
     end_capture();
-    if (id >= ID_LEFT && id <= ID_KEYBOARD) cfg.target = id - ID_LEFT;
+    int k = id - ID_KEY1;
+    if (id >= ID_LEFT && id <= ID_MIDDLE) cfg.mouse[id - ID_LEFT] = !cfg.mouse[id - ID_LEFT];
     else if (id == ID_HOLD || id == ID_AUTO) cfg.hold = id == ID_HOLD;
-    else {
-        begin_capture(id == ID_KEY ? CAP_TARGET : CAP_HOTKEY);
+    else if (k >= 0 && k < cfg.nkeys) { // 登録済みのキーを押したら外す
+        cfg.nkeys--;
+        for (; k < cfg.nkeys; k++) cfg.keys[k] = cfg.keys[k + 1];
+    } else {
+        begin_capture(id == ID_HOTKEY ? CAP_HOTKEY : CAP_TARGET);
         return;
     }
     refresh();
@@ -843,11 +972,11 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
     case WM_HOTKEY:
-        if (!g_thread) start_run();
+        if (!g_running) start_run();
         else stop_run();
         return 0;
     case WM_APP_DONE:
-        if (g_thread && w == g_generation) stop_run();
+        if (g_running && w == g_generation) stop_run();
         return 0;
     case WM_TIMER:
         if (w == TIMER_HOVER) { // 窓の外へ出たら解除
@@ -858,7 +987,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_COMMAND:
         if (!l) return 0;
         if (kind_of(LOWORD(w)) == K_EDIT) {
-            if (HIWORD(w) == EN_KILLFOCUS && !g_thread) read_fields();
+            if (HIWORD(w) == EN_KILLFOCUS && !g_running) read_fields();
             if (HIWORD(w) == EN_KILLFOCUS || HIWORD(w) == EN_SETFOCUS) InvalidateRect(h, NULL, TRUE);
         } else if (LOWORD(w) >= ID_LEFT && (HIWORD(w) == BN_CLICKED || HIWORD(w) == BN_DOUBLECLICKED)) clicked(LOWORD(w));
         return 0;
@@ -881,7 +1010,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         HDC dc = (HDC)w;
         int id = GetDlgCtrlID((HWND)l), bg = C_BG, fg = C_TEXT;
         if (id == ID_STATUS || id == ID_SUB) {
-            if (g_thread) bg = C_ACCENT, fg = C_ON_ACCENT;
+            if (g_running) bg = C_ACCENT, fg = C_ON_ACCENT;
             else if (id == ID_SUB) fg = C_MUTED;
         } else if (id == ID_NOTE) fg = C_MUTED;
         else if (id != ID_LABEL) bg = C_FIELD;
@@ -935,7 +1064,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 
     QueryPerformanceFrequency(&g_freq);
     g_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
-    g_pressed = CreateEventW(NULL, FALSE, FALSE, NULL);
     g_hookReady = CreateEventW(NULL, FALSE, FALSE, NULL);
     ImmDisableIME(0); // 数字を全角で入れてしまうのを防ぐ
     load_config();

@@ -1016,15 +1016,6 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_HOTKEY:
         toggle();
         return 0;
-    case WM_SIZE: // 最小化したら通知領域へしまい、戻ったら通知領域から消す
-        if (w == SIZE_MINIMIZED) {
-            if (!g_tray) g_tray = tray(NIM_ADD);
-            if (g_tray) ShowWindow(h, SW_HIDE);
-        } else if (g_tray) {
-            tray(NIM_DELETE);
-            g_tray = FALSE;
-        }
-        return 0;
     case WM_APP_TRAY:
         if (l == WM_LBUTTONUP) {
             ShowWindow(h, SW_RESTORE);
@@ -1102,7 +1093,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         PostQuitMessage(0);
         return 0;
     }
-    if (m == g_taskbarCreated && g_tray) tray(NIM_ADD); // エクスプローラーが再起動したら出し直す
+    if (m == g_taskbarCreated) g_tray = tray(NIM_ADD); // エクスプローラーが再起動したら出し直す
     return DefWindowProcW(h, m, w, l);
 }
 
@@ -1147,6 +1138,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     write_fields();
     register_hotkey();
     refresh();
+    g_tray = tray(NIM_ADD);
     ShowWindow(g_wnd, show);
 
     MSG msg;
